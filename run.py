@@ -148,6 +148,10 @@ class AudiobookshelfClient:
         author: str | None,
         published_year: int | None,
         speaker: str | None,
+        publisher: str | None,
+        language: str | None,
+        isbn: str | None,
+        asin: str | None,
         overwrite_metadata: bool,
     ) -> dict[str, Any]:
         item_id = item["id"]
@@ -179,6 +183,18 @@ class AudiobookshelfClient:
                 for x in str(speaker).split(",")
                 if x.strip()
             ]
+
+        if publisher and (overwrite_metadata or not metadata.get("publisher")):
+            payload_metadata["publisher"] = publisher
+
+        if language and (overwrite_metadata or not metadata.get("language")):
+            payload_metadata["language"] = language
+
+        if isbn and (overwrite_metadata or not metadata.get("isbn")):
+            payload_metadata["isbn"] = isbn
+
+        if asin and (overwrite_metadata or not metadata.get("asin")):
+            payload_metadata["asin"] = asin
 
         payload: dict[str, Any] = {
             "metadata": payload_metadata,
@@ -292,6 +308,16 @@ def normalize_series_name(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def split_series_name_and_sequence(value: Any) -> tuple[str | None, str | None]:
+    text = clean_series_name(value)
+    if not text:
+        return None, None
+    m = re.match(r"^(?P<name>.+?)\s*#\s*(?P<seq>[^#]+?)\s*$", text)
+    if m:
+        return m.group("name").strip(), m.group("seq").strip()
+    return text, None
+
+
 def get_current_series(metadata: dict[str, Any]) -> tuple[str | None, str | None]:
     series_name = None
     sequence = None
@@ -308,11 +334,17 @@ def get_current_series(metadata: dict[str, Any]) -> tuple[str | None, str | None
         series_name = series.get("name")
         sequence = series.get("sequence")
 
-    if not series_name:
-        series_name = metadata.get("seriesName")
+    if not series_name and metadata.get("seriesName"):
+        series_name = str(metadata["seriesName"]).split(",")[0]
 
     if not sequence:
         sequence = metadata.get("seriesSequence")
+
+    if series_name:
+        parsed_name, parsed_sequence = split_series_name_and_sequence(series_name)
+        series_name = parsed_name
+        if not sequence and parsed_sequence:
+            sequence = parsed_sequence
 
     return series_name, sequence
 
@@ -360,7 +392,10 @@ def collect_existing_series(items: list[dict[str, Any]]) -> list[str]:
                     names.add(clean_series_name(entry["name"]))
 
         if metadata.get("seriesName"):
-            names.add(clean_series_name(metadata["seriesName"]))
+            for part in str(metadata["seriesName"]).split(","):
+                name, _ = split_series_name_and_sequence(part)
+                if name:
+                    names.add(clean_series_name(name))
 
         collapsed = item.get("collapsedSeries")
         if isinstance(collapsed, dict) and collapsed.get("name"):
@@ -435,6 +470,10 @@ def create_schema() -> dict[str, Any]:
             "author": {"type": ["string", "null"]},
             "published_year": {"type": ["integer", "null"]},
             "speaker": {"type": ["string", "null"]},
+            "publisher": {"type": ["string", "null"]},
+            "language": {"type": ["string", "null"]},
+            "isbn": {"type": ["string", "null"]},
+            "asin": {"type": ["string", "null"]},
             "series_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "metadata_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "speaker_confidence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -488,6 +527,10 @@ def create_schema() -> dict[str, Any]:
             "author",
             "published_year",
             "speaker",
+            "publisher",
+            "language",
+            "isbn",
+            "asin",
             "series_confidence",
             "metadata_confidence",
             "speaker_confidence",
@@ -522,13 +565,15 @@ def create_decision_prompt(
         "publishedYear": metadata.get("publishedYear"),
         "publishedDate": metadata.get("publishedDate"),
         "description": shorten(metadata.get("description"), 1600),
+        "publisher": metadata.get("publisher"),
+        "language": metadata.get("language"),
         "isbn": metadata.get("isbn"),
         "asin": metadata.get("asin"),
         "path": item.get("path"),
         "relPath": item.get("relPath"),
     }
 
-    return f"""
+    prompt = f"""
 Du analysierst ein Hörbuch aus Audiobookshelf.
 
 Aufgaben:
@@ -536,7 +581,8 @@ Aufgaben:
 2. Ermittle falls möglich Band-/Episodennummer.
 3. Ermittle Autor und Veröffentlichungsjahr.
 4. Ermittle den Speaker/Sprecher/Narrator des Hörbuchs.
-5. Wenn cover_missing=true ist, suche zusätzlich eine passende Cover-URL.
+5. Ermittle Herausgeber/Verlag, Sprache, ISBN und ASIN.
+6. Wenn cover_missing=true ist, suche zusätzlich eine passende Cover-URL.
 
 Regeln für Serie und Episode:
 - Wähle ausschließlich eine Serie aus der Kandidatenliste.
@@ -564,12 +610,22 @@ Regeln für Speaker/Sprecher/Narrator:
 - speaker_confidence muss widerspiegeln, wie sicher die Sprecher-Zuordnung ist.
 - speaker_source soll angeben, woher die Sprecher-Information hauptsächlich stammt.
 
+Regeln für Herausgeber/Sprache/ISBN/ASIN:
+- publisher: Ermittle den Herausgeber/Verlag der konkreten Hörbuchausgabe.
+- language: Ermittle die Sprache des Hörbuchs als kurzen Code oder Namen, z.B. "de" oder "Deutsch". Bleibe konsistent mit eventuell vorhandenen Metadaten.
+- isbn: Gib nur eine ISBN zurück, wenn sie eindeutig zur passenden Ausgabe gehört.
+- asin: Gib nur eine ASIN (Amazon/Audible) zurück, wenn sie eindeutig zur passenden Ausgabe gehört.
+- Nutze vorhandene Metadaten, Cover und Websuche.
+- Diese vier Felder werden über metadata_confidence abgesichert.
+- Wenn unsicher, gib für das jeweilige Feld null zurück.
+- Erfinde keine ISBN oder ASIN.
+
 Regeln für Cover:
 - cover_missing ist: {str(cover_missing).lower()}.
 - Wenn cover_missing=false ist, gib cover_url=null zurück.
-- Wenn cover_missing=true ist, nutze Websuche.
+- Wenn cover_missing=true ist, nutze Websuche um ein Cover für dieses Hörbuch zu finden.
 - Gib nur eine URL zurück, wenn sie sehr wahrscheinlich zum exakt passenden Titel/Autor gehört.
-- Bevorzuge Verlag, Audible, OpenLibrary, Google Books, Goodreads, Amazon-Medien-CDN, Wikimedia oder seriöse Händler.
+- Bevorzuge Verlags Webseite, Audible, OpenLibrary, Google Books, Goodreads, Amazon-Medien, Wikimedia oder seriöse Händler.
 - Verwende kein generiertes Fantasiecover.
 - Verwende keine Fanart.
 - Verwende kein alternatives Cover, wenn Titel/Autor/Ausgabe nicht plausibel passen.
@@ -581,6 +637,9 @@ Hörbuch:
 Existierende Serien:
 {json.dumps(candidate_series, ensure_ascii=False, indent=2)}
 """.strip()
+    
+    print(prompt)
+    return prompt
 
 
 def decide_with_chatgpt(
@@ -735,6 +794,10 @@ def get_current_metadata_summary(item: dict[str, Any], has_cover_value: bool) ->
         "author": metadata.get("authorName"),
         "published_year": metadata.get("publishedYear") or metadata.get("publishedDate"),
         "speaker": get_existing_speaker(metadata),
+        "publisher": metadata.get("publisher"),
+        "language": metadata.get("language"),
+        "isbn": metadata.get("isbn"),
+        "asin": metadata.get("asin"),
         "has_cover": has_cover_value,
     }
 
@@ -755,6 +818,10 @@ def compute_possible_updates(
     existing_author = metadata.get("authorName") or metadata.get("authors")
     existing_year = metadata.get("publishedYear") or metadata.get("publishedDate")
     existing_speaker = get_existing_speaker(metadata)
+    existing_publisher = metadata.get("publisher")
+    existing_language = metadata.get("language")
+    existing_isbn = metadata.get("isbn")
+    existing_asin = metadata.get("asin")
 
     series_confidence = float(decision.get("series_confidence") or 0)
     metadata_confidence = float(decision.get("metadata_confidence") or 0)
@@ -806,6 +873,30 @@ def compute_possible_updates(
         and (config.overwrite_metadata or not existing_speaker)
     )
 
+    can_update_publisher = (
+        bool(decision.get("publisher"))
+        and metadata_confidence >= config.min_metadata_confidence
+        and (config.overwrite_metadata or not existing_publisher)
+    )
+
+    can_update_language = (
+        bool(decision.get("language"))
+        and metadata_confidence >= config.min_metadata_confidence
+        and (config.overwrite_metadata or not existing_language)
+    )
+
+    can_update_isbn = (
+        bool(decision.get("isbn"))
+        and metadata_confidence >= config.min_metadata_confidence
+        and (config.overwrite_metadata or not existing_isbn)
+    )
+
+    can_update_asin = (
+        bool(decision.get("asin"))
+        and metadata_confidence >= config.min_metadata_confidence
+        and (config.overwrite_metadata or not existing_asin)
+    )
+
     cover_url = decision.get("cover_url")
     can_update_cover = (
         config.fetch_missing_covers
@@ -820,12 +911,20 @@ def compute_possible_updates(
         "author": can_update_author,
         "year": can_update_year,
         "speaker": can_update_speaker,
+        "publisher": can_update_publisher,
+        "language": can_update_language,
+        "isbn": can_update_isbn,
+        "asin": can_update_asin,
         "cover": can_update_cover,
         "any": (
             can_update_series
             or can_update_author
             or can_update_year
             or can_update_speaker
+            or can_update_publisher
+            or can_update_language
+            or can_update_isbn
+            or can_update_asin
             or can_update_cover
         ),
     }
@@ -884,6 +983,38 @@ def build_review_table(
         current.get("speaker") or "",
         proposed.get("speaker") or "",
         f"{float(proposed.get('speaker_confidence') or 0):.2f}",
+    )
+
+    table.add_row(
+        mark(updates["publisher"]),
+        "Herausgeber",
+        current.get("publisher") or "",
+        proposed.get("publisher") or "",
+        f"{float(proposed.get('metadata_confidence') or 0):.2f}",
+    )
+
+    table.add_row(
+        mark(updates["language"]),
+        "Sprache",
+        current.get("language") or "",
+        proposed.get("language") or "",
+        f"{float(proposed.get('metadata_confidence') or 0):.2f}",
+    )
+
+    table.add_row(
+        mark(updates["isbn"]),
+        "ISBN",
+        current.get("isbn") or "",
+        proposed.get("isbn") or "",
+        f"{float(proposed.get('metadata_confidence') or 0):.2f}",
+    )
+
+    table.add_row(
+        mark(updates["asin"]),
+        "ASIN",
+        current.get("asin") or "",
+        proposed.get("asin") or "",
+        f"{float(proposed.get('metadata_confidence') or 0):.2f}",
     )
 
     table.add_row(
@@ -1053,7 +1184,7 @@ def parse_args() -> Config:
     min_cover_confidence = (
         args.min_cover_confidence
         if args.min_cover_confidence is not None
-        else float(os.getenv("MIN_COVER_CONFIDENCE", "0.90"))
+        else float(os.getenv("MIN_COVER_CONFIDENCE", "0.80"))
     )
 
     overwrite_metadata = args.overwrite_metadata or parse_bool(
@@ -1065,6 +1196,7 @@ def parse_args() -> Config:
         os.getenv("FETCH_MISSING_COVERS"),
         default=False,
     )
+    print(min_cover_confidence, fetch_missing_covers)
 
     sleep_seconds = (
         args.sleep
@@ -1213,9 +1345,24 @@ def main() -> int:
 
                 needs_speaker = config.overwrite_metadata or not get_existing_speaker(metadata)
 
+                needs_publisher = config.overwrite_metadata or not metadata.get("publisher")
+                needs_language = config.overwrite_metadata or not metadata.get("language")
+                needs_isbn = config.overwrite_metadata or not metadata.get("isbn")
+                needs_asin = config.overwrite_metadata or not metadata.get("asin")
+
                 needs_cover_unknown = config.fetch_missing_covers
 
-                if needs_series or needs_author or needs_year or needs_speaker or needs_cover_unknown:
+                if (
+                    needs_series
+                    or needs_author
+                    or needs_year
+                    or needs_speaker
+                    or needs_publisher
+                    or needs_language
+                    or needs_isbn
+                    or needs_asin
+                    or needs_cover_unknown
+                ):
                     candidates.append(item)
 
             if config.max_items is not None:
@@ -1342,6 +1489,10 @@ def main() -> int:
                                 if updates["year"]
                                 else None,
                                 speaker=decision.get("speaker") if updates["speaker"] else None,
+                                publisher=decision.get("publisher") if updates["publisher"] else None,
+                                language=decision.get("language") if updates["language"] else None,
+                                isbn=decision.get("isbn") if updates["isbn"] else None,
+                                asin=decision.get("asin") if updates["asin"] else None,
                                 overwrite_metadata=config.overwrite_metadata,
                             )
 
