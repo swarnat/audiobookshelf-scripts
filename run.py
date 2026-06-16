@@ -27,6 +27,15 @@ from rich.progress import (
 from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
+from absclient import (
+    AudiobookshelfClient,
+    build_safe_book_metadata_payload,
+    extract_collection_item_ids,
+    item_label,
+    metadata_of,
+    parse_bool,
+    parse_optional_int,
+)
 
 
 console = Console()
@@ -51,251 +60,6 @@ class Config:
     max_items: int | None
 
 
-class AudiobookshelfClient:
-    def __init__(self, base_url: str, token: str) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/json",
-            }
-        )
-
-    def request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
-        url = f"{self.base_url}{path}"
-        response = self.session.request(method, url, timeout=90, **kwargs)
-
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"{method} {path} failed: HTTP {response.status_code}: {response.text[:1000]}"
-            )
-
-        return response
-
-    def get_json(self, path: str, **params: Any) -> dict[str, Any]:
-        response = self.request(
-            "GET",
-            path,
-            params={k: v for k, v in params.items() if v is not None},
-        )
-        return response.json()
-
-    def patch_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = self.request("PATCH", path, json=payload)
-        return response.json()
-
-    def get_libraries(self) -> list[dict[str, Any]]:
-        data = self.get_json("/api/libraries")
-        return data.get("libraries", [])
-
-    def get_library_items(self, library_id: str) -> list[dict[str, Any]]:
-        data = self.get_json(
-            f"/api/libraries/{library_id}/items",
-            limit=0,
-            minified=0,
-            collapseseries=0,
-        )
-        return data.get("results", [])
-
-    def get_collection(self, collection_id: str) -> dict[str, Any]:
-        return self.get_json(f"/api/collections/{collection_id}")
-
-    def has_cover(self, item_id: str) -> bool:
-        response = self.session.get(
-            f"{self.base_url}/api/items/{item_id}/cover",
-            params={"width": 64, "format": "jpeg"},
-            timeout=30,
-        )
-
-        if response.status_code == 200 and response.content:
-            return True
-
-        if response.status_code == 404:
-            return False
-
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"GET /api/items/{item_id}/cover failed: "
-                f"HTTP {response.status_code}: {response.text[:500]}"
-            )
-
-        return False
-
-    def get_cover_bytes(self, item_id: str) -> bytes | None:
-        response = self.session.get(
-            f"{self.base_url}/api/items/{item_id}/cover",
-            params={"width": 900, "format": "jpeg"},
-            timeout=60,
-        )
-
-        if response.status_code == 404:
-            return None
-
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"GET /api/items/{item_id}/cover failed: "
-                f"HTTP {response.status_code}: {response.text[:500]}"
-            )
-
-        return response.content or None
-
-    def update_item_metadata(
-        self,
-        item: dict[str, Any],
-        series_name: str | None,
-        sequence: str | None,
-        author: str | None,
-        published_year: int | None,
-        speaker: str | None,
-        publisher: str | None,
-        language: str | None,
-        isbn: str | None,
-        asin: str | None,
-        overwrite_metadata: bool,
-    ) -> dict[str, Any]:
-        item_id = item["id"]
-        media = item.get("media") or {}
-        metadata = media.get("metadata") or {}
-
-        payload_metadata = build_safe_book_metadata_payload(metadata)
-
-        if series_name and sequence:
-            payload_metadata["series"] = [
-                {
-                    "name": series_name,
-                    "sequence": str(sequence),
-                }
-            ]
-
-        existing_author = metadata.get("authorName") or metadata.get("authors")
-        if author and (overwrite_metadata or not existing_author):
-            payload_metadata["authors"] = [{"name": author}]
-
-        existing_year = metadata.get("publishedYear") or metadata.get("publishedDate")
-        if published_year and (overwrite_metadata or not existing_year):
-            payload_metadata["publishedYear"] = str(published_year)
-
-        existing_speaker = metadata.get("narratorName") or metadata.get("narrators")
-        if speaker and (overwrite_metadata or not existing_speaker):
-            payload_metadata["narrators"] = [
-                x.strip()
-                for x in str(speaker).split(",")
-                if x.strip()
-            ]
-
-        if publisher and (overwrite_metadata or not metadata.get("publisher")):
-            payload_metadata["publisher"] = publisher
-
-        if language and (overwrite_metadata or not metadata.get("language")):
-            payload_metadata["language"] = language
-
-        if isbn and (overwrite_metadata or not metadata.get("isbn")):
-            payload_metadata["isbn"] = isbn
-
-        if asin and (overwrite_metadata or not metadata.get("asin")):
-            payload_metadata["asin"] = asin
-
-        payload: dict[str, Any] = {
-            "metadata": payload_metadata,
-        }
-
-        if "tags" in media and isinstance(media["tags"], list):
-            payload["tags"] = media["tags"]
-
-        return self.patch_json(f"/api/items/{item_id}/media", payload)
-
-    def upload_cover_from_url(self, item_id: str, cover_url: str) -> dict[str, Any]:
-        response = self.request(
-            "POST",
-            f"/api/items/{item_id}/cover",
-            json={"url": cover_url},
-            headers={
-                **self.session.headers,
-                "Content-Type": "application/json",
-            },
-        )
-        return response.json()
-
-
-def parse_bool(value: str | bool | None, default: bool = False) -> bool:
-    if value is None:
-        return default
-
-    if isinstance(value, bool):
-        return value
-
-    normalized = value.strip().lower()
-
-    if normalized in {"1", "true", "yes", "y", "on"}:
-        return True
-
-    if normalized in {"0", "false", "no", "n", "off"}:
-        return False
-
-    raise ValueError(f"Invalid boolean value: {value!r}")
-
-
-def parse_optional_int(value: str | None) -> int | None:
-    if value is None or value.strip() == "":
-        return None
-    return int(value)
-
-
-def build_safe_book_metadata_payload(metadata: dict[str, Any]) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-
-    simple_fields = [
-        "title",
-        "subtitle",
-        "publishedYear",
-        "publishedDate",
-        "publisher",
-        "description",
-        "isbn",
-        "asin",
-        "language",
-        "explicit",
-    ]
-
-    for field in simple_fields:
-        if field in metadata:
-            payload[field] = metadata[field]
-
-    if isinstance(metadata.get("authors"), list):
-        payload["authors"] = metadata["authors"]
-    elif metadata.get("authorName"):
-        payload["authors"] = [{"name": metadata["authorName"]}]
-
-    if isinstance(metadata.get("narrators"), list):
-        payload["narrators"] = metadata["narrators"]
-    elif metadata.get("narratorName"):
-        payload["narrators"] = [
-            x.strip()
-            for x in str(metadata["narratorName"]).split(",")
-            if x.strip()
-        ]
-
-    if isinstance(metadata.get("genres"), list):
-        payload["genres"] = metadata["genres"]
-
-    if isinstance(metadata.get("series"), list):
-        payload["series"] = metadata["series"]
-    elif isinstance(metadata.get("series"), dict):
-        payload["series"] = [metadata["series"]]
-
-    return payload
-
-
-def metadata_of(item: dict[str, Any]) -> dict[str, Any]:
-    return ((item.get("media") or {}).get("metadata") or {})
-
-
-def item_label(item: dict[str, Any]) -> str:
-    metadata = metadata_of(item)
-    title = metadata.get("title") or item.get("relPath") or item.get("path") or item.get("id")
-    author = metadata.get("authorName")
-    return f"{title} — {author}" if author else str(title)
 
 
 def clean_series_name(value: Any) -> str:
@@ -316,6 +80,23 @@ def split_series_name_and_sequence(value: Any) -> tuple[str | None, str | None]:
     if m:
         return m.group("name").strip(), m.group("seq").strip()
     return text, None
+
+
+_TITLE_EPISODE_PATTERNS = [
+    r"\b(?:folge|episode|teil|band|kapitel|vol\.?|volume|nr\.?)\s*\d",
+    r"#\s*\d",
+    r"^\s*\d+\s*[:.\-–]\s*\S",
+]
+
+
+def title_has_episode_marker(title: Any) -> bool:
+    text = clean_series_name(title)
+    if not text:
+        return False
+    return any(
+        re.search(pattern, text, flags=re.IGNORECASE | re.UNICODE)
+        for pattern in _TITLE_EPISODE_PATTERNS
+    )
 
 
 def get_current_series(metadata: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -376,70 +157,27 @@ def get_existing_speaker(metadata: dict[str, Any]) -> str | None:
     return None
 
 
-def collect_existing_series(items: list[dict[str, Any]]) -> list[str]:
+def collect_all_server_series(
+    client: AudiobookshelfClient,
+    libraries: list[dict[str, Any]],
+) -> list[str]:
     names: set[str] = set()
 
-    for item in items:
-        metadata = metadata_of(item)
-        series = metadata.get("series")
+    for library in libraries:
+        if library.get("mediaType") != "book":
+            continue
 
-        if isinstance(series, dict) and series.get("name"):
-            names.add(clean_series_name(series["name"]))
+        for series in client.get_library_series(library["id"]):
+            if not isinstance(series, dict):
+                continue
 
-        if isinstance(series, list):
-            for entry in series:
-                if isinstance(entry, dict) and entry.get("name"):
-                    names.add(clean_series_name(entry["name"]))
-
-        if metadata.get("seriesName"):
-            for part in str(metadata["seriesName"]).split(","):
-                name, _ = split_series_name_and_sequence(part)
-                if name:
-                    names.add(clean_series_name(name))
-
-        collapsed = item.get("collapsedSeries")
-        if isinstance(collapsed, dict) and collapsed.get("name"):
-            names.add(clean_series_name(collapsed["name"]))
+            name, _ = split_series_name_and_sequence(series.get("name"))
+            if name:
+                names.add(clean_series_name(name))
 
     return sorted(x for x in names if x)
 
 
-def extract_collection_item_ids(collection: dict[str, Any]) -> set[str]:
-    ids: set[str] = set()
-
-    possible_lists = [
-        collection.get("books"),
-        collection.get("items"),
-        collection.get("libraryItems"),
-        collection.get("collectionItems"),
-    ]
-
-    for value in possible_lists:
-        if not isinstance(value, list):
-            continue
-
-        for entry in value:
-            if isinstance(entry, str):
-                ids.add(entry)
-                continue
-
-            if not isinstance(entry, dict):
-                continue
-
-            for key in ("id", "libraryItemId", "libraryItemID", "itemId", "bookId"):
-                if entry.get(key):
-                    ids.add(str(entry[key]))
-
-            nested = entry.get("libraryItem") or entry.get("item") or entry.get("book")
-            if isinstance(nested, dict) and nested.get("id"):
-                ids.add(str(nested["id"]))
-
-    for key in ("bookIds", "itemIds", "libraryItemIds"):
-        value = collection.get(key)
-        if isinstance(value, list):
-            ids.update(str(x) for x in value if x)
-
-    return ids
 
 
 def shorten(value: Any, max_len: int) -> str | None:
@@ -465,6 +203,8 @@ def create_schema() -> dict[str, Any]:
         "additionalProperties": False,
         "properties": {
             "match": {"type": "boolean"},
+            "title": {"type": ["string", "null"]},
+            "title_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "series_name": {"type": ["string", "null"]},
             "sequence": {"type": ["string", "null"]},
             "author": {"type": ["string", "null"]},
@@ -477,9 +217,6 @@ def create_schema() -> dict[str, Any]:
             "series_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "metadata_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "speaker_confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "cover_url": {"type": ["string", "null"]},
-            "cover_confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "cover_reason": {"type": "string"},
             "reason": {"type": "string"},
             "episode_number_source": {
                 "type": "string",
@@ -522,6 +259,8 @@ def create_schema() -> dict[str, Any]:
         },
         "required": [
             "match",
+            "title",
+            "title_confidence",
             "series_name",
             "sequence",
             "author",
@@ -534,9 +273,6 @@ def create_schema() -> dict[str, Any]:
             "series_confidence",
             "metadata_confidence",
             "speaker_confidence",
-            "cover_url",
-            "cover_confidence",
-            "cover_reason",
             "reason",
             "episode_number_source",
             "metadata_source",
@@ -548,7 +284,6 @@ def create_schema() -> dict[str, Any]:
 def create_decision_prompt(
     item: dict[str, Any],
     candidate_series: list[str],
-    cover_missing: bool,
 ) -> str:
     metadata = metadata_of(item)
     current_series_name, current_sequence = get_current_series(metadata)
@@ -582,7 +317,22 @@ Aufgaben:
 3. Ermittle Autor und Veröffentlichungsjahr.
 4. Ermittle den Speaker/Sprecher/Narrator des Hörbuchs.
 5. Ermittle Herausgeber/Verlag, Sprache, ISBN und ASIN.
-6. Wenn cover_missing=true ist, suche zusätzlich eine passende Cover-URL.
+6. Bereinige den Titel, falls er eine Folgen-/Episodennummer oder einen Serienpräfix enthält.
+
+Regeln für Titel:
+- Wenn der Titel eine Folgen-/Episoden-/Bandnummer oder einen Serienpräfix enthält
+  (z.B. "Folge 199: Der grüne Kobold", "Band 3 - Die Rache der Zwerge",
+  "Die drei ??? - 199 Der grüne Kobold"), gib in title den bereinigten reinen Werktitel
+  ohne diese Nummer/Präfix zurück (z.B. "Der grüne Kobold").
+- Der bereinigte Titel muss ein Teil des Originaltitels sein; erfinde keinen neuen Titel und
+  übersetze ihn nicht.
+- Entferne nur Nummern/Präfixe, die eindeutig zur Folge/Episode/Serie gehören. Lass Zahlen,
+  die echter Bestandteil des Werktitels sind (z.B. "1984", "Sieben Minuten nach Mitternacht"),
+  unverändert.
+- Wenn keine Bereinigung nötig ist, gib title=null zurück.
+- Die in solchen Titeln enthaltene Nummer ist ein starker Hinweis auf die Episoden-/Bandnummer
+  (sequence).
+- title_confidence muss widerspiegeln, wie sicher die Titelbereinigung ist.
 
 Regeln für Serie und Episode:
 - Wähle ausschließlich eine Serie aus der Kandidatenliste.
@@ -612,24 +362,13 @@ Regeln für Speaker/Sprecher/Narrator:
 
 Regeln für Herausgeber/Sprache/ISBN/ASIN:
 - publisher: Ermittle den Herausgeber/Verlag der konkreten Hörbuchausgabe.
-- language: Ermittle die Sprache des Hörbuchs als kurzen Code oder Namen, z.B. "de" oder "Deutsch". Bleibe konsistent mit eventuell vorhandenen Metadaten.
+- language: Ermittle die Sprache des Hörbuchs als kurzen Code oder Namen, z.B. "Deutsch" order "Englisch". Bleibe konsistent mit eventuell vorhandenen Metadaten.
 - isbn: Gib nur eine ISBN zurück, wenn sie eindeutig zur passenden Ausgabe gehört.
 - asin: Gib nur eine ASIN (Amazon/Audible) zurück, wenn sie eindeutig zur passenden Ausgabe gehört.
 - Nutze vorhandene Metadaten, Cover und Websuche.
 - Diese vier Felder werden über metadata_confidence abgesichert.
 - Wenn unsicher, gib für das jeweilige Feld null zurück.
 - Erfinde keine ISBN oder ASIN.
-
-Regeln für Cover:
-- cover_missing ist: {str(cover_missing).lower()}.
-- Wenn cover_missing=false ist, gib cover_url=null zurück.
-- Wenn cover_missing=true ist, nutze Websuche um ein Cover für dieses Hörbuch zu finden.
-- Gib nur eine URL zurück, wenn sie sehr wahrscheinlich zum exakt passenden Titel/Autor gehört.
-- Bevorzuge Verlags Webseite, Audible, OpenLibrary, Google Books, Goodreads, Amazon-Medien, Wikimedia oder seriöse Händler.
-- Verwende kein generiertes Fantasiecover.
-- Verwende keine Fanart.
-- Verwende kein alternatives Cover, wenn Titel/Autor/Ausgabe nicht plausibel passen.
-- Wenn du keine sichere Cover-URL findest, gib cover_url=null zurück.
 
 Hörbuch:
 {json.dumps(compact_item, ensure_ascii=False, indent=2)}
@@ -638,7 +377,6 @@ Existierende Serien:
 {json.dumps(candidate_series, ensure_ascii=False, indent=2)}
 """.strip()
     
-    print(prompt)
     return prompt
 
 
@@ -648,12 +386,11 @@ def decide_with_chatgpt(
     item: dict[str, Any],
     candidate_series: list[str],
     cover_bytes: bytes | None,
-    cover_missing: bool,
 ) -> dict[str, Any]:
     content: list[dict[str, Any]] = [
         {
             "type": "input_text",
-            "text": create_decision_prompt(item, candidate_series, cover_missing),
+            "text": create_decision_prompt(item, candidate_series),
         }
     ]
 
@@ -705,12 +442,187 @@ def decide_with_chatgpt(
             f"Modellvorschlag war: {proposed_series!r}"
         )
 
-    if not cover_missing:
-        decision["cover_url"] = None
-        decision["cover_confidence"] = 0
-        decision["cover_reason"] = "Cover ist bereits vorhanden."
-
     return decision
+
+
+def create_cover_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "cover_url": {"type": ["string", "null"]},
+            "cover_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "is_direct_image_url": {"type": "boolean"},
+            "cover_reason": {"type": "string"},
+        },
+        "required": [
+            "cover_url",
+            "cover_confidence",
+            "is_direct_image_url",
+            "cover_reason",
+        ],
+    }
+
+
+def create_cover_prompt(
+    title: str | None,
+    author: str | None,
+    series_name: str | None,
+    sequence: str | None,
+    published_year: Any,
+    isbn: str | None,
+    asin: str | None,
+) -> str:
+    work = {
+        "title": title,
+        "author": author,
+        "series": series_name,
+        "sequence": sequence,
+        "published_year": published_year,
+        "isbn": isbn,
+        "asin": asin,
+    }
+
+    return f"""
+Du bist ein spezialisierter Cover-Finder für Hörbücher/Bücher.
+Deine EINZIGE Aufgabe: Finde per Websuche eine DIREKTE Bild-URL für das Cover dieses Werks.
+
+Was "direkte Bild-URL" bedeutet:
+- Die URL muss direkt auf eine Bilddatei zeigen (Content-Type image/...), typischerweise endend
+  auf .jpg, .jpeg, .png oder .webp.
+- KEINE Webseite, KEINE Produkt-/Landing-/Detailseite.
+- GUT (direkte Bilddatei): https://m.media-amazon.com/images/I/XXXXXXXXXX.jpg
+- SCHLECHT (Webseite): https://www.audible.de/pd/Die-Rache-der-Zwerge-Hoerbuch/3844918892
+- SCHLECHT (Webseite): https://www.amazon.de/dp/3844918892
+- SCHLECHT (Webseite): https://www.goodreads.com/book/show/123456
+
+Vorgehen:
+- Nutze die Websuche, um die konkrete Ausgabe zu finden (Titel/Autor, ggf. ISBN/ASIN).
+- Extrahiere aus den Suchergebnissen bzw. der Trefferseite die direkte Bilddatei-URL des Covers
+  (das eigentliche Bild, z.B. die <img>-src- bzw. CDN-Bild-URL), NICHT die Adresse der Seite selbst.
+- Bevorzuge stabile Bild-CDNs: Amazon-Medien (m.media-amazon.com/images/...), Verlags-CDN,
+  OpenLibrary (covers.openlibrary.org), Google Books (books.google.com/books/content?...), Wikimedia.
+- Wenn eine ISBN bekannt ist, ist https://covers.openlibrary.org/b/isbn/<ISBN>-L.jpg eine zulässige
+  direkte Bild-URL.
+
+Regeln:
+- Gib in cover_url ausschließlich eine direkte Bild-URL zurück, oder null.
+- Setze is_direct_image_url nur dann true, wenn die URL sicher direkt auf eine Bilddatei zeigt.
+- Wenn du keine sichere direkte Bild-URL findest, gib cover_url=null und is_direct_image_url=false
+  zurück. Rate keine URL und konstruiere keine fiktive Bild-ID.
+- Verwende kein generiertes Fantasiecover und keine Fanart.
+- cover_confidence: wie sicher, dass die URL das korrekte Cover als direkte Bilddatei ist.
+- cover_reason: kurze Begründung inkl. Quelle.
+
+Werk:
+{json.dumps(work, ensure_ascii=False, indent=2)}
+""".strip()
+
+
+def is_probably_direct_image_url(url: str | None) -> bool:
+    if not is_probably_valid_cover_url(url):
+        return False
+
+    parsed = urlparse(str(url))
+    path = parsed.path.lower()
+    host = parsed.netloc.lower()
+
+    # Reject obvious product/landing/detail pages even if the model claims otherwise.
+    landing_markers = ["/dp/", "/gp/", "/pd/", "/book/show/", "/title/", "/werk/"]
+    if any(marker in path for marker in landing_markers):
+        return False
+
+    if path.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return True
+
+    # Known image CDNs that serve images without a file extension in the path.
+    image_cdn_hints = [
+        ("m.media-amazon.com", "/images/"),
+        ("images-na.ssl-images-amazon.com", "/images/"),
+        ("covers.openlibrary.org", "/b/"),
+        ("books.google.", "/books/content"),
+        ("books.google.", "/books/publisher/content"),
+        ("upload.wikimedia.org", "/"),
+    ]
+    if any(h in host and p in path for h, p in image_cdn_hints):
+        return True
+
+    return False
+
+
+def decide_cover_with_chatgpt(
+    openai_client: OpenAI,
+    model: str,
+    item: dict[str, Any],
+    decision: dict[str, Any],
+) -> dict[str, Any]:
+    metadata = metadata_of(item)
+    series_name, sequence = get_current_series(metadata)
+
+    title = decision.get("title") or metadata.get("title")
+    author = decision.get("author") or metadata.get("authorName")
+    published_year = (
+        decision.get("published_year")
+        or metadata.get("publishedYear")
+        or metadata.get("publishedDate")
+    )
+    isbn = decision.get("isbn") or metadata.get("isbn")
+    asin = decision.get("asin") or metadata.get("asin")
+
+    response = openai_client.responses.create(
+        model=model,
+        tools=[
+            {
+                "type": "web_search",
+                "search_context_size": "low",
+            }
+        ],
+        tool_choice="auto",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": create_cover_prompt(
+                            title=title,
+                            author=author,
+                            series_name=series_name,
+                            sequence=sequence,
+                            published_year=published_year,
+                            isbn=isbn,
+                            asin=asin,
+                        ),
+                    }
+                ],
+            }
+        ],
+        text={
+            "format": {
+                "type": "json_schema",
+                "name": "audiobookshelf_cover_decision",
+                "schema": create_cover_schema(),
+                "strict": True,
+            }
+        },
+    )
+
+    cover = json.loads(response.output_text)
+
+    cover_url = cover.get("cover_url")
+
+    # The model must self-assert a direct image URL, and the URL must also pass our
+    # own direct-image heuristic. Otherwise drop it — this is what stops landing
+    # pages (Audible/Amazon/Goodreads) from being proposed as covers.
+    if not cover.get("is_direct_image_url") or not is_probably_direct_image_url(cover_url):
+        cover["cover_url"] = None
+        cover["cover_confidence"] = 0
+        cover["cover_reason"] = (
+            f"{cover.get('cover_reason') or ''} "
+            "Keine direkte Bild-URL geliefert (vermutlich Webseite statt Bilddatei)."
+        ).strip()
+
+    return cover
 
 
 def is_probably_valid_cover_url(url: str | None) -> bool:
@@ -789,6 +701,7 @@ def get_current_metadata_summary(item: dict[str, Any], has_cover_value: bool) ->
     series_name, sequence = get_current_series(metadata)
 
     return {
+        "title": metadata.get("title"),
         "series": series_name,
         "sequence": sequence,
         "author": metadata.get("authorName"),
@@ -827,6 +740,27 @@ def compute_possible_updates(
     metadata_confidence = float(decision.get("metadata_confidence") or 0)
     speaker_confidence = float(decision.get("speaker_confidence") or 0)
     cover_confidence = float(decision.get("cover_confidence") or 0)
+    title_confidence = float(decision.get("title_confidence") or 0)
+
+    existing_title = metadata.get("title")
+    proposed_title = decision.get("title")
+    normalized_current_title = normalize_series_name(existing_title)
+    normalized_proposed_title = normalize_series_name(proposed_title)
+
+    # Title is always present, so this is a *cleanup*, not a fill-if-missing.
+    # Only accept it when the cleaned title actually differs and is a genuine
+    # subset of the original (i.e. a prefix/marker was stripped, not a rewrite),
+    # unless the user explicitly opted into overwriting metadata.
+    can_update_title = (
+        bool(proposed_title)
+        and title_confidence >= config.min_metadata_confidence
+        and bool(normalized_proposed_title)
+        and normalized_proposed_title != normalized_current_title
+        and (
+            normalized_proposed_title in normalized_current_title
+            or config.overwrite_metadata
+        )
+    )
 
     proposed_series_name = decision.get("series_name")
     proposed_sequence = decision.get("sequence")
@@ -907,6 +841,7 @@ def compute_possible_updates(
     )
 
     return {
+        "title": can_update_title,
         "series": can_update_series,
         "author": can_update_author,
         "year": can_update_year,
@@ -917,7 +852,8 @@ def compute_possible_updates(
         "asin": can_update_asin,
         "cover": can_update_cover,
         "any": (
-            can_update_series
+            can_update_title
+            or can_update_series
             or can_update_author
             or can_update_year
             or can_update_speaker
@@ -944,6 +880,14 @@ def build_review_table(
 
     def mark(enabled: bool) -> str:
         return "[green]ja[/green]" if enabled else "[dim]nein[/dim]"
+
+    table.add_row(
+        mark(updates["title"]),
+        "Titel",
+        current.get("title") or "",
+        proposed.get("title") or current.get("title") or "",
+        f"{float(proposed.get('title_confidence') or 0):.2f}",
+    )
 
     table.add_row(
         mark(updates["series"]),
@@ -1256,10 +1200,27 @@ def main() -> int:
     abs_client = AudiobookshelfClient(config.abs_url, config.abs_token)
     openai_client = OpenAI()
 
-    libraries = abs_client.get_libraries()
+    all_libraries = abs_client.get_libraries()
+
+    # Candidate series are gathered from ALL media on the server, independent of
+    # the collection or library filter. This way a filtered book can still be
+    # matched against every series that exists anywhere on the server.
+    candidate_series = collect_all_server_series(abs_client, all_libraries)
+
+    console.print(
+        f"[cyan]Serien serverweit geladen:[/cyan] {len(candidate_series)} bekannte Serien."
+    )
+
+    if not candidate_series:
+        console.print(
+            "[yellow]Keine existierenden Serien auf dem Server gefunden. "
+            "Serien-Zuordnung wird dadurch unmöglich; Metadaten/Cover/Speaker können trotzdem geprüft werden.[/yellow]"
+        )
+
+    libraries = all_libraries
 
     if config.library_id:
-        libraries = [lib for lib in libraries if lib.get("id") == config.library_id]
+        libraries = [lib for lib in all_libraries if lib.get("id") == config.library_id]
         if not libraries:
             console.print(f"[red]Library nicht gefunden: {config.library_id}[/red]")
             return 1
@@ -1315,14 +1276,6 @@ def main() -> int:
                 if not items:
                     continue
 
-            candidate_series = collect_existing_series(items)
-
-            if not candidate_series:
-                console.print(
-                    "[yellow]Keine existierenden Serien in dieser Auswahl gefunden. "
-                    "Serien-Zuordnung wird dadurch unmöglich; Metadaten/Cover/Speaker können trotzdem geprüft werden.[/yellow]"
-                )
-
             candidates = []
 
             for item in items:
@@ -1350,6 +1303,8 @@ def main() -> int:
                 needs_isbn = config.overwrite_metadata or not metadata.get("isbn")
                 needs_asin = config.overwrite_metadata or not metadata.get("asin")
 
+                needs_title = title_has_episode_marker(metadata.get("title"))
+
                 needs_cover_unknown = config.fetch_missing_covers
 
                 if (
@@ -1361,6 +1316,7 @@ def main() -> int:
                     or needs_language
                     or needs_isbn
                     or needs_asin
+                    or needs_title
                     or needs_cover_unknown
                 ):
                     candidates.append(item)
@@ -1371,7 +1327,7 @@ def main() -> int:
             console.print(
                 f"[dim]Medien gesamt in Auswahl:[/] {len(items)} | "
                 f"[dim]zu prüfen:[/] {len(candidates)} | "
-                f"[dim]bekannte Serien in Auswahl:[/] {len(candidate_series)}"
+                f"[dim]bekannte Serien serverweit:[/] {len(candidate_series)}"
             )
 
             with Progress(
@@ -1412,8 +1368,30 @@ def main() -> int:
                             item=item,
                             candidate_series=candidate_series,
                             cover_bytes=cover_bytes,
-                            cover_missing=cover_missing,
                         )
+
+                        # Cover is handled by a dedicated, cover-only prompt that is
+                        # forced to return a direct image URL (not a website).
+                        if config.fetch_missing_covers and cover_missing:
+                            cover_decision = decide_cover_with_chatgpt(
+                                openai_client=openai_client,
+                                model=config.openai_model,
+                                item=item,
+                                decision=decision,
+                            )
+                            decision["cover_url"] = cover_decision.get("cover_url")
+                            decision["cover_confidence"] = (
+                                cover_decision.get("cover_confidence") or 0
+                            )
+                            decision["cover_reason"] = cover_decision.get("cover_reason") or ""
+                        else:
+                            decision["cover_url"] = None
+                            decision["cover_confidence"] = 0
+                            decision["cover_reason"] = (
+                                "Cover ist bereits vorhanden."
+                                if not cover_missing
+                                else "Cover-Suche deaktiviert."
+                            )
 
                         updates = compute_possible_updates(
                             item=item,
@@ -1426,12 +1404,10 @@ def main() -> int:
                             cover_url = decision.get("cover_url")
                             if not check_remote_image_url(str(cover_url)):
                                 updates["cover"] = False
-                                updates["any"] = (
-                                    updates["series"]
-                                    or updates["author"]
-                                    or updates["year"]
-                                    or updates["speaker"]
-                                    or updates["cover"]
+                                updates["any"] = any(
+                                    value
+                                    for key, value in updates.items()
+                                    if key != "any"
                                 )
                                 decision["cover_reason"] = (
                                     f"{decision.get('cover_reason') or ''} "
@@ -1482,6 +1458,7 @@ def main() -> int:
                         if should_apply:
                             abs_client.update_item_metadata(
                                 item=item,
+                                title=decision.get("title") if updates["title"] else None,
                                 series_name=series_name_to_write,
                                 sequence=sequence_to_write,
                                 author=decision.get("author") if updates["author"] else None,
